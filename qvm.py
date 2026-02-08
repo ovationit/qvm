@@ -86,6 +86,7 @@ DNSOPTS="-d local 8.8.8.8"
 TIMEZONEOPTS="UTC"
 PROXYOPTS="none"
 APKREPOSOPTS="-1 -c"
+USEROPTS="none"
 SSHDOPTS="openssh"
 NTPOPTS="busybox"
 DISKOPTS="-m sys /dev/vda"
@@ -408,21 +409,27 @@ class Manager:
             )
 
             # Handle any remaining interactive prompts + wait for completion
+            # Stream console output line-by-line for real-time feedback
             while True:
                 idx: int = child.expect(
                     [
-                        r"(?i)new password",
-                        r"(?i)retype password",
-                        r"(?i)again",
-                        r"Installation is complete",
-                        r"localhost:~#",
+                        r"(?i)new password",       # 0
+                        r"(?i)retype password",     # 1
+                        r"(?i)again",               # 2
+                        r"Installation is complete", # 3 - done
+                        r"localhost:~#",            # 4 - done
+                        r"\r?\n",                   # 5 - any line of output
                     ],
                     timeout=600,
                 )
                 if idx <= 2:
                     child.sendline("root")
-                else:
+                elif idx <= 4:
                     break
+                elif idx == 5:
+                    line = (child.before or "").strip()
+                    if line:
+                        self._send(conn, {"status": "progress", "msg": f"  {line}"})
 
             child.sendline("poweroff")
             child.expect(pexpect.EOF, timeout=120)
