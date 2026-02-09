@@ -56,6 +56,14 @@ start() {
     mount --bind /rw/home /home
     mount --bind /rw/usrlocal /usr/local
 
+    # Initialize home directory for user
+    if [ ! -d /home/user ]; then
+        mkdir -p /home/user
+        cp -a /etc/skel/. /home/user/ 2>/dev/null || true
+        chown -R user:user /home/user
+        chmod 700 /home/user
+    fi
+
     if [ -f /rw/config/bind-dirs.conf ]; then
         while read -r dir; do
             [ -z "$dir" ] && continue
@@ -73,6 +81,11 @@ start() {
 
     eend 0
 }
+"""
+
+AUTOLOGIN_SCRIPT: str = """\
+#!/bin/sh
+exec login -f user
 """
 
 ANSWERFILE: str = """\
@@ -495,10 +508,41 @@ class Manager:
             child.expect("#")
 
             self._send(
-                conn, {"status": "progress", "msg": "Installing e2fsprogs..."}
+                conn, {"status": "progress", "msg": "Installing e2fsprogs and doas..."}
             )
-            child.sendline("apk add e2fsprogs")
+            child.sendline("apk add e2fsprogs doas")
             child.expect("#", timeout=120)
+
+            self._send(
+                conn, {"status": "progress", "msg": "Setting up user account..."}
+            )
+
+            # Create user account and lock passwords
+            child.sendline("adduser -D -s /bin/sh user")
+            child.expect("#")
+            child.sendline("passwd -l user")
+            child.expect("#")
+            child.sendline("passwd -l root")
+            child.expect("#")
+
+            # Configure doas for passwordless root
+            child.sendline("echo 'permit nopass user' > /etc/doas.conf")
+            child.expect("#")
+
+            # Set up serial auto-login
+            self._send(
+                conn, {"status": "progress", "msg": "Configuring auto-login..."}
+            )
+            _write_file_via_serial(child, "/usr/sbin/autologin", AUTOLOGIN_SCRIPT)
+            child.sendline("chmod +x /usr/sbin/autologin")
+            child.expect("#")
+            child.sendline("sed -i '/^ttyS0/d' /etc/inittab")
+            child.expect("#")
+            child.sendline(
+                "echo 'ttyS0::respawn:/sbin/getty -n -l /usr/sbin/autologin"
+                " 115200 ttyS0 vt100' >> /etc/inittab"
+            )
+            child.expect("#")
 
             child.sendline("poweroff")
             child.expect(pexpect.EOF, timeout=120)
