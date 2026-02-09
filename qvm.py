@@ -213,7 +213,46 @@ def save_metadata(path: Path, data: dict[str, Any]) -> None:
     tmp.rename(path)
 
 
+def get_uncommitted_overlay(tpl_name: str) -> Path | None:
+    """Return path to uncommitted template overlay if one exists, else None."""
+    # Don't use an overlay that's being actively written to
+    data = get_vm_runtime(tpl_name)
+    if data is not None and data.get("vm_type") == "template" and data.get("running"):
+        return None
+
+    meta_path = template_dir(tpl_name) / "metadata.json"
+    if not meta_path.is_file():
+        return None
+    meta = load_metadata(meta_path)
+    head = str(meta["head"])
+
+    disks = template_disks_dir(tpl_name)
+    overlays = sorted(disks.glob("update-*.qcow2"))
+    if not overlays:
+        return None
+
+    latest = overlays[-1]
+    if latest.name == head:
+        return None
+
+    if head == "root.qcow2":
+        return latest
+
+    try:
+        head_num = int(head.split("-")[1].split(".")[0])
+        latest_num = int(latest.stem.split("-")[1])
+        if latest_num > head_num:
+            return latest
+    except (IndexError, ValueError):
+        pass
+
+    return None
+
+
 def get_head(tpl_name: str) -> Path:
+    uncommitted = get_uncommitted_overlay(tpl_name)
+    if uncommitted is not None:
+        return uncommitted
     meta = load_metadata(template_dir(tpl_name) / "metadata.json")
     return template_disks_dir(tpl_name) / str(meta["head"])
 
@@ -415,7 +454,7 @@ def _maybe_auto_flatten(tpl_name: str) -> None:
     for vm_name, vm_data in list_running_vms():
         if vm_data.get("vm_type") == "template" and vm_name == tpl_name:
             return
-        if vm_data.get("vm_type") == "appvm" and vm_data.get("template") == tpl_name:
+        if vm_data.get("vm_type") in ("appvm", "dispvm") and vm_data.get("template") == tpl_name:
             return
     _do_flatten(tpl_name)
 
@@ -647,15 +686,16 @@ def template_start(name: str, display: bool = False) -> None:
         sys.exit(1)
 
     runtime = get_vm_runtime(name)
-    if runtime is not None:
-        if runtime.get("running"):
-            print(f"Error: '{name}' is already running", file=sys.stderr)
-        else:
-            print(
-                f"Error: '{name}' has uncommitted changes"
-                f" (use 'template commit {name}' or 'template discard {name}')",
-                file=sys.stderr,
-            )
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: '{name}' is already running", file=sys.stderr)
+        sys.exit(1)
+
+    if get_uncommitted_overlay(name) is not None:
+        print(
+            f"Error: '{name}' has uncommitted changes"
+            f" (use 'template commit {name}' or 'template discard {name}')",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     meta = load_metadata(tpl / "metadata.json")
@@ -734,21 +774,21 @@ def template_stop(name: str) -> None:
 
 def template_commit(name: str) -> None:
     ensure_dirs()
-    data = get_vm_runtime(name)
-    if data is None or data.get("vm_type") != "template" or data.get("running"):
-        if data is not None and data.get("running"):
-            print(f"Error: template '{name}' is still running", file=sys.stderr)
-        else:
-            print(f"Error: no uncommitted changes for '{name}'", file=sys.stderr)
+    runtime = get_vm_runtime(name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: template '{name}' is still running", file=sys.stderr)
         sys.exit(1)
-    assert data is not None
 
-    overlay = data.get("overlay")
-    if overlay:
-        meta_path = template_dir(name) / "metadata.json"
-        meta = load_metadata(meta_path)
-        meta["head"] = overlay
-        save_metadata(meta_path, meta)
+    overlay_path = get_uncommitted_overlay(name)
+    if overlay_path is None:
+        print(f"Error: no uncommitted changes for '{name}'", file=sys.stderr)
+        sys.exit(1)
+    assert overlay_path is not None
+
+    meta_path = template_dir(name) / "metadata.json"
+    meta = load_metadata(meta_path)
+    meta["head"] = overlay_path.name
+    save_metadata(meta_path, meta)
 
     _cleanup_runtime(name)
     print(f"Template '{name}' changes committed.")
@@ -756,19 +796,26 @@ def template_commit(name: str) -> None:
 
 def template_discard(name: str) -> None:
     ensure_dirs()
-    data = get_vm_runtime(name)
-    if data is None or data.get("vm_type") != "template" or data.get("running"):
-        if data is not None and data.get("running"):
-            print(f"Error: template '{name}' is still running", file=sys.stderr)
-        else:
-            print(f"Error: no uncommitted changes for '{name}'", file=sys.stderr)
+    runtime = get_vm_runtime(name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: template '{name}' is still running", file=sys.stderr)
         sys.exit(1)
-    assert data is not None
 
-    overlay = data.get("overlay")
-    if overlay:
-        overlay_path = template_disks_dir(name) / overlay
-        overlay_path.unlink(missing_ok=True)
+    overlay_path = get_uncommitted_overlay(name)
+    if overlay_path is None:
+        print(f"Error: no uncommitted changes for '{name}'", file=sys.stderr)
+        sys.exit(1)
+    assert overlay_path is not None
+
+    for vm_name, vm_data in list_running_vms():
+        if vm_data.get("vm_type") in ("appvm", "dispvm") and vm_data.get("template") == name:
+            print(
+                f"Error: '{vm_name}' is running against uncommitted changes from '{name}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    overlay_path.unlink(missing_ok=True)
 
     _cleanup_runtime(name)
     print(f"Template '{name}' changes discarded.")
@@ -814,7 +861,7 @@ def template_list() -> None:
             runtime = get_vm_runtime(d.name)
             if runtime is not None and runtime.get("running"):
                 state = "running"
-            elif runtime is not None:
+            elif get_uncommitted_overlay(d.name) is not None:
                 state = "uncommitted"
             else:
                 state = "stopped"
@@ -894,6 +941,8 @@ def appvm_start(
     _maybe_auto_flatten(tpl_name)
 
     head = get_head(tpl_name)
+    if get_uncommitted_overlay(tpl_name) is not None:
+        print(f"Note: using uncommitted template changes from '{tpl_name}'")
     private = appvm_disks_dir(name) / "private.qcow2"
 
     ssh_port = find_ssh_port()
@@ -1012,6 +1061,8 @@ def dispvm_start(
         sys.exit(1)
 
     head = get_head(template)
+    if get_uncommitted_overlay(template) is not None:
+        print(f"Note: using uncommitted template changes from '{template}'")
 
     private = runtime_dir() / f"{name}.private.qcow2"
     subprocess.run(
