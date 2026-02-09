@@ -257,7 +257,7 @@ def build_qemu_cmd(
     display: bool = False,
     netdev_extra: str = "",
 ) -> list[str]:
-    cmd = [QEMU_BIN, "-enable-kvm", "-m", ram, "-smp", str(cpus)]
+    cmd = [QEMU_BIN, "-nodefaults", "-enable-kvm", "-m", ram, "-smp", str(cpus)]
     for drv in drives:
         cmd.extend(["-drive", drv])
     cmd.extend(
@@ -427,6 +427,7 @@ def template_create(name: str, iso: str) -> None:
     # Phase 2: install Alpine via pexpect
     qemu_cmd = [
         QEMU_BIN,
+        "-nodefaults",
         "-enable-kvm",
         "-m",
         "1G",
@@ -505,6 +506,7 @@ def template_create(name: str, iso: str) -> None:
     # Phase 3: inject guest init script (second boot from installed disk)
     qemu_cmd_p3 = [
         QEMU_BIN,
+        "-nodefaults",
         "-enable-kvm",
         "-m",
         "1G",
