@@ -23,6 +23,10 @@ import pexpect  # type: ignore[import-untyped]
 QVM_DIR: Path = Path.home() / ".qvm"
 TEMPLATES_DIR: Path = QVM_DIR / "templates"
 APPVMS_DIR: Path = QVM_DIR / "appvms"
+SSH_DIR: Path = QVM_DIR / "ssh"
+SSH_KEY: Path = SSH_DIR / "id_ed25519"
+SSH_PORT_MIN: int = 10022
+SSH_PORT_MAX: int = 10999
 ROOT_SIZE: str = "2G"
 PRIVATE_SIZE: str = "2G"
 QEMU_BIN: str = "qemu-system-x86_64"
@@ -137,6 +141,39 @@ def ensure_dirs() -> None:
     TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
     APPVMS_DIR.mkdir(parents=True, exist_ok=True)
     runtime_dir().mkdir(parents=True, exist_ok=True)
+
+
+# ── SSH helpers ──────────────────────────────────────────────────────────────
+
+
+def ensure_ssh_key() -> Path:
+    if SSH_KEY.exists():
+        return SSH_KEY
+    SSH_DIR.mkdir(parents=True, exist_ok=True)
+    SSH_DIR.chmod(0o700)
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-f", str(SSH_KEY), "-N", "", "-q"],
+        check=True,
+    )
+    return SSH_KEY
+
+
+def ssh_public_key() -> str:
+    key = ensure_ssh_key()
+    return key.with_suffix(".pub").read_text().strip()
+
+
+def find_ssh_port() -> int:
+    for port in range(SSH_PORT_MIN, SSH_PORT_MAX + 1):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", port))
+            s.close()
+            return port
+        except OSError:
+            continue
+    print("Error: no free port in range 10022-10999", file=sys.stderr)
+    sys.exit(1)
 
 
 # ── Metadata and overlay helpers ─────────────────────────────────────────────
@@ -510,12 +547,13 @@ def template_create(name: str, iso: str) -> None:
 
         print("Setting up user account...")
 
-        # Create user account and lock passwords
+        # Create user account with no password (use * not ! to avoid
+        # OpenSSH 10+ treating the account as locked and rejecting pubkey)
         child.sendline("adduser -D -s /bin/sh user")
         child.expect("#")
-        child.sendline("passwd -l user")
+        child.sendline("sed -i 's/^user:[^:]*:/user:*:/' /etc/shadow")
         child.expect("#")
-        child.sendline("passwd -l root")
+        child.sendline("sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow")
         child.expect("#")
 
         # Configure doas for passwordless root
@@ -533,6 +571,21 @@ def template_create(name: str, iso: str) -> None:
             "echo 'ttyS0::respawn:/sbin/getty -n -l /usr/sbin/autologin"
             " 115200 ttyS0 vt100' >> /etc/inittab"
         )
+        child.expect("#")
+
+        # Inject SSH public key for passwordless access
+        print("Injecting SSH public key...")
+        pubkey = ssh_public_key()
+        for d in ["/etc/skel/.ssh", "/home/user/.ssh"]:
+            child.sendline(f"mkdir -p {d}")
+            child.expect("#")
+            child.sendline(f"echo '{pubkey}' > {d}/authorized_keys")
+            child.expect("#")
+            child.sendline(f"chmod 700 {d}")
+            child.expect("#")
+            child.sendline(f"chmod 600 {d}/authorized_keys")
+            child.expect("#")
+        child.sendline("chown -R user:user /home/user/.ssh")
         child.expect("#")
 
         child.sendline("poweroff")
@@ -594,12 +647,15 @@ def template_start(name: str, display: bool = False) -> None:
         capture_output=True,
     )
 
+    ssh_port = find_ssh_port()
+
     cmd = build_qemu_cmd(
         name=name,
         drives=[f"file={overlay_path},format=qcow2,if=virtio"],
         ram=str(meta.get("ram", "1G")),
         cpus=int(meta.get("cpus", 2)),
         display=display,
+        netdev_extra=f",hostfwd=tcp::{ssh_port}-:22",
     )
 
     proc = subprocess.Popen(
@@ -619,9 +675,14 @@ def template_start(name: str, display: bool = False) -> None:
 
     save_metadata(
         vm_runtime_path(name),
-        {"pid": proc.pid, "vm_type": "template", "overlay": overlay_name},
+        {
+            "pid": proc.pid,
+            "vm_type": "template",
+            "overlay": overlay_name,
+            "ssh_port": ssh_port,
+        },
     )
-    print(f"Template '{name}' started.")
+    print(f"Template '{name}' started (SSH on port {ssh_port}).")
 
 
 def template_stop(name: str) -> None:
@@ -800,7 +861,9 @@ def appvm_start(
     head = get_head(tpl_name)
     private = vm / "private.qcow2"
 
-    netdev_extra = ""
+    ssh_port = find_ssh_port()
+
+    netdev_extra = f",hostfwd=tcp::{ssh_port}-:22"
     for p in ports or []:
         try:
             host_port, guest_port = p.split(":")
@@ -839,9 +902,14 @@ def appvm_start(
 
     save_metadata(
         vm_runtime_path(name),
-        {"pid": proc.pid, "vm_type": "appvm", "template": tpl_name},
+        {
+            "pid": proc.pid,
+            "vm_type": "appvm",
+            "template": tpl_name,
+            "ssh_port": ssh_port,
+        },
     )
-    print(f"AppVM '{name}' started.")
+    print(f"AppVM '{name}' started (SSH on port {ssh_port}).")
 
 
 def appvm_stop(name: str) -> None:
@@ -944,6 +1012,80 @@ def stop_all() -> None:
     print("All VMs stopped.")
 
 
+# ── SSH / SCP / SFTP ─────────────────────────────────────────────────────────
+
+
+def _ssh_opts(name: str) -> tuple[str, int]:
+    data = get_vm_runtime(name)
+    if data is None or not data.get("running"):
+        print(f"Error: '{name}' is not running", file=sys.stderr)
+        sys.exit(1)
+    assert data is not None
+    if "ssh_port" not in data:
+        print(
+            f"Error: '{name}' has no SSH port (started before SSH support?)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    port: int = int(data["ssh_port"])
+    return str(ensure_ssh_key()), port
+
+
+def _base_ssh_args(key: str, port: int) -> list[str]:
+    return [
+        "-i", key,
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+    ]
+
+
+def ssh_connect(name: str, extra_args: list[str] | None = None) -> None:
+    key, port = _ssh_opts(name)
+    cmd = ["ssh", *_base_ssh_args(key, port), "-p", str(port), "user@localhost"]
+    if extra_args:
+        cmd.extend(extra_args)
+    os.execvp("ssh", cmd)
+
+
+def scp_transfer(name: str, args: list[str]) -> None:
+    key, port = _ssh_opts(name)
+    cmd = ["scp", *_base_ssh_args(key, port), "-P", str(port)]
+    for arg in args:
+        if arg.startswith(":"):
+            cmd.append(f"user@localhost{arg}")
+        else:
+            cmd.append(arg)
+    os.execvp("scp", cmd)
+
+
+def send_to_vm(name: str, path: str) -> None:
+    key, port = _ssh_opts(name)
+    src = Path(path)
+    if not src.exists():
+        print(f"Error: '{path}' not found", file=sys.stderr)
+        sys.exit(1)
+    base = _base_ssh_args(key, port)
+    subprocess.run(
+        ["ssh", *base, "-p", str(port), "user@localhost", "mkdir -p ~/incoming"],
+        check=True,
+    )
+    cmd = ["scp", *base, "-P", str(port)]
+    if src.is_dir():
+        cmd.append("-r")
+    cmd.extend([str(src), "user@localhost:incoming/"])
+    os.execvp("scp", cmd)
+
+
+def sftp_connect(name: str, extra_args: list[str] | None = None) -> None:
+    key, port = _ssh_opts(name)
+    cmd = ["sftp", *_base_ssh_args(key, port), "-P", str(port)]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append("user@localhost")
+    os.execvp("sftp", cmd)
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 
@@ -957,6 +1099,22 @@ def main() -> None:
 
     con = sub.add_parser("console", help="Attach to VM serial console")
     con.add_argument("name", help="VM name (template or appvm)")
+
+    ssh_p = sub.add_parser("ssh", help="SSH into a running VM")
+    ssh_p.add_argument("name")
+    ssh_p.add_argument("extra", nargs=argparse.REMAINDER)
+
+    scp_p = sub.add_parser("scp", help="Copy files to/from a VM (use :path for VM)")
+    scp_p.add_argument("name")
+    scp_p.add_argument("args", nargs=argparse.REMAINDER)
+
+    send_p = sub.add_parser("send", help="Send file/dir to VM ~/incoming/")
+    send_p.add_argument("name")
+    send_p.add_argument("path", help="Local file or directory to send")
+
+    sftp_p = sub.add_parser("sftp", help="SFTP into a running VM")
+    sftp_p.add_argument("name")
+    sftp_p.add_argument("extra", nargs=argparse.REMAINDER)
 
     tpl = sub.add_parser("template", help="Template management")
     tpl_sub = tpl.add_subparsers(dest="action")
@@ -1012,6 +1170,20 @@ def main() -> None:
         stop_all()
     elif args.category == "console":
         attach_console(args.name)
+    elif args.category == "ssh":
+        extra = [a for a in args.extra if a != "--"]
+        ssh_connect(args.name, extra or None)
+    elif args.category == "scp":
+        scp_args = [a for a in args.args if a != "--"]
+        if not scp_args:
+            print("Usage: qvm scp <name> <src> <dst> (use :path for VM)", file=sys.stderr)
+            sys.exit(1)
+        scp_transfer(args.name, scp_args)
+    elif args.category == "send":
+        send_to_vm(args.name, args.path)
+    elif args.category == "sftp":
+        extra = [a for a in args.extra if a != "--"]
+        sftp_connect(args.name, extra or None)
     elif args.category == "template":
         action: str | None = getattr(args, "action", None)
         if action == "create":
