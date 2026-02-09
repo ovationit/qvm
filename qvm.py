@@ -134,6 +134,26 @@ def appvm_dir(name: str) -> Path:
     return APPVMS_DIR / name
 
 
+def template_disks_dir(name: str) -> Path:
+    return TEMPLATES_DIR / name / "disks"
+
+
+def appvm_disks_dir(name: str) -> Path:
+    return APPVMS_DIR / name / "disks"
+
+
+def _mkdir_nocow(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            ["chattr", "+C", str(path)],
+            capture_output=True,
+            check=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
+
+
 def vm_runtime_path(name: str) -> Path:
     return runtime_dir() / f"{name}.json"
 
@@ -195,7 +215,7 @@ def save_metadata(path: Path, data: dict[str, Any]) -> None:
 
 def get_head(tpl_name: str) -> Path:
     meta = load_metadata(template_dir(tpl_name) / "metadata.json")
-    return template_dir(tpl_name) / str(meta["head"])
+    return template_disks_dir(tpl_name) / str(meta["head"])
 
 
 def overlay_chain_depth(tpl_name: str) -> int:
@@ -218,8 +238,8 @@ def overlay_chain_depth(tpl_name: str) -> int:
 
 
 def next_overlay_name(tpl_name: str) -> str:
-    tpl = template_dir(tpl_name)
-    existing = sorted(tpl.glob("update-*.qcow2"))
+    disks = template_disks_dir(tpl_name)
+    existing = sorted(disks.glob("update-*.qcow2"))
     if not existing:
         return "update-001.qcow2"
     last_num = int(existing[-1].stem.split("-")[1])
@@ -359,12 +379,13 @@ def _cleanup_runtime(name: str) -> None:
 
 def _do_flatten(tpl_name: str) -> None:
     tpl = template_dir(tpl_name)
+    disks = template_disks_dir(tpl_name)
     meta = load_metadata(tpl / "metadata.json")
     if meta["head"] == "root.qcow2":
         return
 
-    head_path = tpl / str(meta["head"])
-    new_root = tpl / "root-new.qcow2"
+    head_path = disks / str(meta["head"])
+    new_root = disks / "root-new.qcow2"
 
     subprocess.run(
         [QEMU_IMG, "convert", str(head_path), "-O", "qcow2", str(new_root)],
@@ -372,10 +393,10 @@ def _do_flatten(tpl_name: str) -> None:
         capture_output=True,
     )
 
-    for f in tpl.glob("update-*.qcow2"):
+    for f in disks.glob("update-*.qcow2"):
         f.unlink()
 
-    old_root = tpl / "root.qcow2"
+    old_root = disks / "root.qcow2"
     if old_root.exists():
         old_root.unlink()
     new_root.rename(old_root)
@@ -414,7 +435,9 @@ def template_create(name: str, iso: str) -> None:
         sys.exit(1)
 
     tpl.mkdir(parents=True)
-    root = tpl / "root.qcow2"
+    disks = template_disks_dir(name)
+    _mkdir_nocow(disks)
+    root = disks / "root.qcow2"
 
     # Phase 1: create disk
     subprocess.run(
@@ -632,10 +655,11 @@ def template_start(name: str, display: bool = False) -> None:
         sys.exit(1)
 
     meta = load_metadata(tpl / "metadata.json")
-    head = tpl / str(meta["head"])
+    disks = template_disks_dir(name)
+    head = disks / str(meta["head"])
 
     overlay_name = next_overlay_name(name)
-    overlay_path = tpl / overlay_name
+    overlay_path = disks / overlay_name
     subprocess.run(
         [
             QEMU_IMG,
@@ -739,7 +763,7 @@ def template_discard(name: str) -> None:
 
     overlay = data.get("overlay")
     if overlay:
-        overlay_path = template_dir(name) / overlay
+        overlay_path = template_disks_dir(name) / overlay
         overlay_path.unlink(missing_ok=True)
 
     _cleanup_runtime(name)
@@ -827,7 +851,9 @@ def appvm_create(name: str, template: str) -> None:
         sys.exit(1)
 
     vm.mkdir(parents=True)
-    private = vm / "private.qcow2"
+    disks = appvm_disks_dir(name)
+    _mkdir_nocow(disks)
+    private = disks / "private.qcow2"
     subprocess.run(
         [QEMU_IMG, "create", "-f", "qcow2", str(private), PRIVATE_SIZE],
         check=True,
@@ -864,7 +890,7 @@ def appvm_start(
     _maybe_auto_flatten(tpl_name)
 
     head = get_head(tpl_name)
-    private = vm / "private.qcow2"
+    private = appvm_disks_dir(name) / "private.qcow2"
 
     ssh_port = find_ssh_port()
 
@@ -1138,7 +1164,7 @@ def stop_all() -> None:
         print(f"Stopping '{name}'...")
         _shutdown_vm(name, data["pid"])
         if data.get("vm_type") == "template" and data.get("overlay"):
-            overlay_path = template_dir(name) / data["overlay"]
+            overlay_path = template_disks_dir(name) / data["overlay"]
             overlay_path.unlink(missing_ok=True)
         elif data.get("vm_type") == "dispvm" and data.get("private_path"):
             Path(data["private_path"]).unlink(missing_ok=True)
