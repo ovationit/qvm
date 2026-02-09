@@ -1209,6 +1209,61 @@ def attach_console(name: str) -> None:
         print("\n[Detached]")
 
 
+def status_all() -> None:
+    ensure_dirs()
+    rows: list[tuple[str, str, str, str, str]] = []
+
+    if TEMPLATES_DIR.is_dir():
+        for d in sorted(TEMPLATES_DIR.iterdir()):
+            meta_path = d / "metadata.json"
+            if not meta_path.is_file():
+                continue
+            runtime = get_vm_runtime(d.name)
+            if runtime is not None and runtime.get("running"):
+                state = "running"
+                ssh = str(runtime.get("ssh_port", ""))
+                pid = str(runtime.get("pid", ""))
+            elif get_uncommitted_overlay(d.name) is not None:
+                state = "uncommitted"
+                ssh = ""
+                pid = ""
+            else:
+                state = "stopped"
+                ssh = ""
+                pid = ""
+            rows.append((d.name, "template", state, ssh, pid))
+
+    if APPVMS_DIR.is_dir():
+        for d in sorted(APPVMS_DIR.iterdir()):
+            meta_path = d / "metadata.json"
+            if not meta_path.is_file():
+                continue
+            meta = load_metadata(meta_path)
+            runtime = get_vm_runtime(d.name)
+            running = runtime is not None and runtime.get("vm_type") == "appvm"
+            state = "running" if running else "stopped"
+            ssh = str(runtime["ssh_port"]) if running and runtime else ""
+            pid = str(runtime["pid"]) if running and runtime else ""
+            rows.append((d.name, f"appvm({meta.get('template', '')})", state, ssh, pid))
+
+    for name, data in list_running_vms():
+        if data.get("vm_type") == "dispvm":
+            rows.append((
+                name,
+                f"dispvm({data.get('template', '')})",
+                "running",
+                str(data.get("ssh_port", "")),
+                str(data.get("pid", "")),
+            ))
+
+    if not rows:
+        print("No VMs.")
+        return
+    print(f"{'NAME':<20} {'TYPE':<20} {'STATE':<12} {'SSH':<8} {'PID':<10}")
+    for name, typ, state, ssh, pid in rows:
+        print(f"{name:<20} {typ:<20} {state:<12} {ssh:<8} {pid:<10}")
+
+
 def stop_all() -> None:
     ensure_dirs()
     vms = list_running_vms()
@@ -1310,6 +1365,7 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="category")
 
+    sub.add_parser("status", help="Show status of all VMs")
     sub.add_parser("stop-all", help="Stop all running VMs")
 
     con = sub.add_parser("console", help="Attach to VM serial console")
@@ -1400,7 +1456,9 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.category == "stop-all":
+    if args.category == "status":
+        status_all()
+    elif args.category == "stop-all":
         stop_all()
     elif args.category == "console":
         attach_console(args.name)
