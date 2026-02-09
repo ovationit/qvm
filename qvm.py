@@ -1093,12 +1093,10 @@ class Client:
         print(f"Template '{name}' created successfully.")
 
     def template_start(self, name: str, display: bool = False) -> None:
-        resps = self.send_command(
+        self.send_command(
             {"cmd": "template_start", "name": name, "display": display}
         )
-        serial = resps[-1].get("serial", "")
-        if serial and not display:
-            self.attach_console(str(serial))
+        print(f"Template '{name}' started.")
 
     def template_stop(self, name: str) -> None:
         self.send_command({"cmd": "template_stop", "name": name})
@@ -1130,7 +1128,7 @@ class Client:
     def appvm_start(
         self, name: str, display: bool = False, ports: list[str] | None = None
     ) -> None:
-        resps = self.send_command(
+        self.send_command(
             {
                 "cmd": "appvm_start",
                 "name": name,
@@ -1138,9 +1136,7 @@ class Client:
                 "ports": ports or [],
             }
         )
-        serial = resps[-1].get("serial", "")
-        if serial and not display:
-            self.attach_console(str(serial))
+        print(f"AppVM '{name}' started.")
 
     def appvm_stop(self, name: str) -> None:
         self.send_command({"cmd": "appvm_stop", "name": name})
@@ -1158,6 +1154,10 @@ class Client:
             pid = str(vm.get("pid", "")) if vm["running"] else ""
             print(f"{vm['name']:<15} {vm['template']:<15} {state:<10} {pid:<10}")
 
+    def console(self, name: str) -> None:
+        serial = str(serial_sock_path(name))
+        self.attach_console(serial)
+
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -1169,6 +1169,9 @@ def main() -> None:
     sub = parser.add_subparsers(dest="category")
 
     sub.add_parser("daemon", help="Start QVM daemon")
+
+    con = sub.add_parser("console", help="Attach to VM serial console")
+    con.add_argument("name", help="VM name (template or appvm)")
 
     tpl = sub.add_parser("template", help="Template management")
     tpl_sub = tpl.add_subparsers(dest="action")
@@ -1216,6 +1219,8 @@ def main() -> None:
 
     if args.category == "daemon":
         Manager().run()
+    elif args.category == "console":
+        Client().console(args.name)
     elif args.category == "template":
         client = Client()
         action: str | None = getattr(args, "action", None)
