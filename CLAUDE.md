@@ -1,1 +1,1 @@
-type check afterm making changes with `ty`
+type check afterm making changes with `ty check`
