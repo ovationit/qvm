@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import select
 import signal
 import socket
@@ -296,6 +297,8 @@ def get_vm_runtime(name: str) -> dict[str, Any] | None:
     pid = data.get("pid")
     alive = pid is not None and _pid_alive(pid)
     if not alive and data.get("vm_type") != "template":
+        if data.get("vm_type") == "dispvm" and data.get("private_path"):
+            Path(data["private_path"]).unlink(missing_ok=True)
         _cleanup_runtime(name)
         return None
     data["running"] = alive
@@ -956,6 +959,133 @@ def appvm_list() -> None:
         print(f"{vm['name']:<15} {vm['template']:<15} {state:<10} {pid:<10}")
 
 
+# ── DispVM commands ───────────────────────────────────────────────────────────
+
+
+def dispvm_start(
+    template: str, display: bool = False, ports: list[str] | None = None
+) -> None:
+    ensure_dirs()
+
+    if not (template_dir(template) / "metadata.json").is_file():
+        print(f"Error: template '{template}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    _maybe_auto_flatten(template)
+
+    for _ in range(10):
+        name = f"disp-{secrets.token_hex(2)}"
+        if get_vm_runtime(name) is None:
+            break
+    else:
+        print("Error: could not generate unique dispvm name", file=sys.stderr)
+        sys.exit(1)
+
+    head = get_head(template)
+
+    private = runtime_dir() / f"{name}.private.qcow2"
+    subprocess.run(
+        [QEMU_IMG, "create", "-f", "qcow2", str(private), PRIVATE_SIZE],
+        check=True,
+        capture_output=True,
+    )
+
+    ssh_port = find_ssh_port()
+
+    netdev_extra = f",hostfwd=tcp::{ssh_port}-:22"
+    for p in ports or []:
+        try:
+            host_port, guest_port = p.split(":")
+        except ValueError:
+            print(
+                f"Error: invalid port format: {p} (expected H:G)", file=sys.stderr
+            )
+            private.unlink(missing_ok=True)
+            sys.exit(1)
+        netdev_extra += f",hostfwd=tcp::{host_port}-:{guest_port}"
+
+    cmd = build_qemu_cmd(
+        name=name,
+        drives=[
+            f"file={head.resolve()},format=qcow2,if=virtio,snapshot=on",
+            f"file={private},format=qcow2,if=virtio",
+        ],
+        ram="512M",
+        cpus=1,
+        display=display,
+        netdev_extra=netdev_extra,
+    )
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        private.unlink(missing_ok=True)
+        print(
+            f"Error: QEMU failed to start (exit {proc.returncode})", file=sys.stderr
+        )
+        sys.exit(1)
+
+    save_metadata(
+        vm_runtime_path(name),
+        {
+            "pid": proc.pid,
+            "vm_type": "dispvm",
+            "template": template,
+            "ssh_port": ssh_port,
+            "private_path": str(private),
+        },
+    )
+    print(f"DispVM '{name}' started (SSH on port {ssh_port}).")
+
+
+def dispvm_stop(name: str) -> None:
+    ensure_dirs()
+    data = get_vm_runtime(name)
+    if data is None or data.get("vm_type") != "dispvm" or not data.get("running"):
+        print(f"Error: dispvm '{name}' is not running", file=sys.stderr)
+        sys.exit(1)
+    assert data is not None
+
+    _shutdown_vm(name, data["pid"])
+
+    private_path = data.get("private_path")
+    if private_path:
+        Path(private_path).unlink(missing_ok=True)
+
+    _cleanup_runtime(name)
+    print(f"DispVM '{name}' destroyed.")
+
+
+def dispvm_list() -> None:
+    ensure_dirs()
+    dispvms: list[dict[str, Any]] = []
+    for name, data in list_running_vms():
+        if data.get("vm_type") == "dispvm":
+            dispvms.append(
+                {
+                    "name": name,
+                    "template": data.get("template", ""),
+                    "pid": data.get("pid"),
+                    "ssh_port": data.get("ssh_port"),
+                }
+            )
+    if not dispvms:
+        print("No running DispVMs.")
+        return
+    print(f"{'NAME':<15} {'TEMPLATE':<15} {'SSH':<8} {'PID':<10}")
+    for vm in dispvms:
+        print(
+            f"{vm['name']:<15} {vm['template']:<15}"
+            f" {vm['ssh_port'] or '':<8} {vm['pid'] or '':<10}"
+        )
+
+
 # ── Console & stop-all ────────────────────────────────────────────────────────
 
 
@@ -1010,6 +1140,8 @@ def stop_all() -> None:
         if data.get("vm_type") == "template" and data.get("overlay"):
             overlay_path = template_dir(name) / data["overlay"]
             overlay_path.unlink(missing_ok=True)
+        elif data.get("vm_type") == "dispvm" and data.get("private_path"):
+            Path(data["private_path"]).unlink(missing_ok=True)
         _cleanup_runtime(name)
     print("All VMs stopped.")
 
@@ -1166,6 +1298,25 @@ def main() -> None:
 
     app_sub.add_parser("list", help="List AppVMs")
 
+    disp = sub.add_parser("dispvm", help="Disposable VM management")
+    disp_sub = disp.add_subparsers(dest="action")
+
+    ds = disp_sub.add_parser("start", help="Start a disposable VM")
+    ds.add_argument("template", help="Template to use")
+    ds.add_argument("--display", action="store_true", help="Graphical display")
+    ds.add_argument(
+        "--port",
+        action="append",
+        dest="ports",
+        default=[],
+        help="Port forward H:G (repeatable)",
+    )
+
+    dstop = disp_sub.add_parser("stop", help="Stop and destroy a disposable VM")
+    dstop.add_argument("name", help="DispVM name")
+
+    disp_sub.add_parser("list", help="List running disposable VMs")
+
     args = parser.parse_args()
 
     if args.category == "stop-all":
@@ -1216,6 +1367,16 @@ def main() -> None:
             appvm_list()
         else:
             app.print_help()
+    elif args.category == "dispvm":
+        action = getattr(args, "action", None)
+        if action == "start":
+            dispvm_start(args.template, args.display, args.ports)
+        elif action == "stop":
+            dispvm_stop(args.name)
+        elif action == "list":
+            dispvm_list()
+        else:
+            disp.print_help()
     else:
         parser.print_help()
 
