@@ -469,6 +469,8 @@ def template_create(name: str, iso: str) -> None:
         "user,id=net0",
         "-device",
         "virtio-net-pci,netdev=net0",
+        "-serial",
+        "mon:stdio",
         "-nographic",
     ]
     print("Booting ISO...")
@@ -544,6 +546,8 @@ def template_create(name: str, iso: str) -> None:
         "user,id=net0",
         "-device",
         "virtio-net-pci,netdev=net0",
+        "-serial",
+        "mon:stdio",
         "-nographic",
     ]
 
