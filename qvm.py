@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -14,6 +16,7 @@ import sys
 import termios
 import time
 import tty
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -24,90 +27,77 @@ import pexpect  # type: ignore[import-untyped]
 QVM_DIR: Path = Path.home() / ".qvm"
 TEMPLATES_DIR: Path = QVM_DIR / "templates"
 APPVMS_DIR: Path = QVM_DIR / "appvms"
+CACHE_DIR: Path = QVM_DIR / "cache"
 SSH_DIR: Path = QVM_DIR / "ssh"
 SSH_KEY: Path = SSH_DIR / "id_ed25519"
 SSH_PORT_MIN: int = 10022
 SSH_PORT_MAX: int = 10999
-ROOT_SIZE: str = "2G"
+ROOT_SIZE: str = "4G"
 PRIVATE_SIZE: str = "2G"
 QEMU_BIN: str = "qemu-system-x86_64"
 QEMU_IMG: str = "qemu-img"
+DEBIAN_IMAGE_FILENAME: str = "debian-13-nocloud-amd64.qcow2"
+DEBIAN_IMAGE_URL: str = f"https://cloud.debian.org/images/cloud/trixie/latest/{DEBIAN_IMAGE_FILENAME}"
+DEBIAN_SHA512SUMS_URL: str = "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS"
 
 # ── Guest content ─────────────────────────────────────────────────────────────
 
-QVM_INIT_SCRIPT: str = r"""#!/sbin/openrc-run
-description="QVM AppVM setup"
-depend() {
-    need localmount
-    before networking
-}
-start() {
-    [ -b /dev/vdb ] || return 0
+QVM_SYSTEMD_UNIT: str = """\
+[Unit]
+Description=QVM AppVM setup
+After=local-fs.target
+Before=network.target
 
-    ebegin "Setting up AppVM private storage"
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/qvm-appvm-setup
+RemainAfterExit=yes
 
-    if ! blkid /dev/vdb | grep -q ext4; then
-        mkfs.ext4 -q -L private /dev/vdb
-    fi
-
-    mkdir -p /rw
-    mount /dev/vdb /rw
-
-    mkdir -p /rw/home /rw/usrlocal /rw/config /rw/bind-dirs
-
-    mount --bind /rw/home /home
-    mount --bind /rw/usrlocal /usr/local
-
-    # Initialize home directory for user
-    if [ ! -d /home/user ]; then
-        mkdir -p /home/user
-        cp -a /etc/skel/. /home/user/ 2>/dev/null || true
-        chown -R user:user /home/user
-        chmod 700 /home/user
-    fi
-
-    if [ -f /rw/config/bind-dirs.conf ]; then
-        while read -r dir; do
-            [ -z "$dir" ] && continue
-            [ "${dir#\#}" != "$dir" ] && continue
-            bdir="/rw/bind-dirs${dir}"
-            if [ ! -e "$bdir" ]; then
-                mkdir -p "$(dirname "$bdir")"
-                cp -a "$dir" "$bdir" 2>/dev/null || mkdir -p "$bdir"
-            fi
-            mount --bind "$bdir" "$dir"
-        done < /rw/config/bind-dirs.conf
-    fi
-
-    [ -x /rw/config/rc.local ] && /rw/config/rc.local
-
-    eend 0
-}
+[Install]
+WantedBy=multi-user.target
 """
 
-AUTOLOGIN_SCRIPT: str = """\
-#!/bin/sh
-exec login -f user
-"""
+QVM_APPVM_SETUP_SCRIPT: str = r"""#!/bin/bash
+set -e
 
-ANSWERFILE: str = """\
-KEYMAPOPTS="none"
-HOSTNAMEOPTS="alpine"
-INTERFACESOPTS="auto lo
-iface lo inet loopback
-auto eth0
-iface eth0 inet static
-    address 10.0.2.15
-    netmask 255.255.255.0
-    gateway 10.0.2.2"
-DNSOPTS="-d local 10.0.2.3"
-TIMEZONEOPTS="UTC"
-PROXYOPTS="none"
-APKREPOSOPTS="-1 -c"
-USEROPTS="none"
-SSHDOPTS="openssh"
-NTPOPTS="busybox"
-DISKOPTS="-m sys /dev/vda"
+[ -b /dev/vdb ] || exit 0
+
+if ! blkid /dev/vdb | grep -q ext4; then
+    mkfs.ext4 -q -L private /dev/vdb
+fi
+
+mkdir -p /rw
+mount /dev/vdb /rw
+
+mkdir -p /rw/home /rw/usrlocal /rw/config /rw/bind-dirs
+
+mount --bind /rw/home /home
+mount --bind /rw/usrlocal /usr/local
+
+# Initialize home directory for user
+if [ ! -d /home/user ]; then
+    mkdir -p /home/user
+    cp -a /etc/skel/. /home/user/ 2>/dev/null || true
+    chown -R user:user /home/user
+    chmod 700 /home/user
+fi
+
+if [ -f /rw/config/bind-dirs.conf ]; then
+    while read -r dir; do
+        [ -z "$dir" ] && continue
+        [ "${dir#\#}" != "$dir" ] && continue
+        bdir="/rw/bind-dirs${dir}"
+        if [ ! -e "$bdir" ]; then
+            mkdir -p "$(dirname "$bdir")"
+            cp -a "$dir" "$bdir" 2>/dev/null || mkdir -p "$bdir"
+        fi
+        mount --bind "$bdir" "$dir"
+    done < /rw/config/bind-dirs.conf
+fi
+
+[ -x /rw/config/rc.local ] && /rw/config/rc.local
+
+exit 0
 """
 
 # ── Path helpers ──────────────────────────────────────────────────────────────
@@ -161,7 +151,98 @@ def vm_runtime_path(name: str) -> Path:
 def ensure_dirs() -> None:
     TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
     APPVMS_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     runtime_dir().mkdir(parents=True, exist_ok=True)
+
+
+# ── Debian image helpers ─────────────────────────────────────────────────────
+
+
+def _download_with_progress(url: str, dest: Path) -> None:
+    tmp = dest.with_suffix(".tmp")
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req) as resp:
+            total = int(resp.headers.get("Content-Length", 0))
+            downloaded = 0
+            with open(tmp, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total > 0:
+                        pct = downloaded * 100 // total
+                        mb = downloaded // (1024 * 1024)
+                        total_mb = total // (1024 * 1024)
+                        print(f"\r  {mb}/{total_mb} MB ({pct}%)", end="", flush=True)
+            if total > 0:
+                print()
+        tmp.rename(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _verify_sha512(path: Path, expected: str) -> bool:
+    h = hashlib.sha512()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest() == expected
+
+
+def _ensure_debian_image() -> Path:
+    cached = CACHE_DIR / DEBIAN_IMAGE_FILENAME
+    ensure_dirs()
+
+    # Fetch SHA512SUMS to get expected hash
+    print("Fetching SHA512SUMS...")
+    try:
+        with urllib.request.urlopen(DEBIAN_SHA512SUMS_URL) as resp:
+            sums_text = resp.read().decode()
+    except Exception as e:
+        if cached.is_file():
+            print(f"Warning: could not fetch checksums ({e}), using cached image")
+            return cached
+        print(f"Error: could not fetch checksums: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    expected_hash: str = ""
+    for line in sums_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == DEBIAN_IMAGE_FILENAME:
+            expected_hash = parts[0]
+            break
+
+    if not expected_hash:
+        print(f"Error: {DEBIAN_IMAGE_FILENAME} not found in SHA512SUMS", file=sys.stderr)
+        sys.exit(1)
+
+    # Check cache
+    if cached.is_file():
+        print("Verifying cached image...")
+        if _verify_sha512(cached, expected_hash):
+            print("Cached image OK.")
+            return cached
+        print("Cached image checksum mismatch, re-downloading...")
+        cached.unlink()
+
+    print(f"Downloading {DEBIAN_IMAGE_FILENAME}...")
+    _download_with_progress(DEBIAN_IMAGE_URL, cached)
+
+    print("Verifying download...")
+    if not _verify_sha512(cached, expected_hash):
+        cached.unlink(missing_ok=True)
+        print("Error: downloaded image checksum mismatch", file=sys.stderr)
+        sys.exit(1)
+
+    print("Download verified OK.")
+    return cached
 
 
 # ── SSH helpers ──────────────────────────────────────────────────────────────
@@ -462,34 +543,36 @@ def _maybe_auto_flatten(tpl_name: str) -> None:
 # ── Template commands ─────────────────────────────────────────────────────────
 
 
-def template_create(name: str, iso: str) -> None:
+def template_create(name: str) -> None:
     ensure_dirs()
     tpl = template_dir(name)
 
     if tpl.exists():
         print(f"Error: template '{name}' already exists", file=sys.stderr)
         sys.exit(1)
-    if not Path(iso).is_file():
-        print(f"Error: ISO not found: {iso}", file=sys.stderr)
-        sys.exit(1)
+
+    # Phase 1: get Debian image and prepare disk
+    src_image = _ensure_debian_image()
 
     tpl.mkdir(parents=True)
     disks = template_disks_dir(name)
     _mkdir_nocow(disks)
     root = disks / "root.qcow2"
 
-    # Phase 1: create disk
+    print("Copying base image...")
+    shutil.copy2(str(src_image), str(root))
+
     subprocess.run(
-        [QEMU_IMG, "create", "-f", "qcow2", str(root), ROOT_SIZE],
+        [QEMU_IMG, "resize", str(root), ROOT_SIZE],
         check=True,
         capture_output=True,
     )
     save_metadata(
         tpl / "metadata.json", {"head": "root.qcow2", "ram": "1G", "cpus": 2}
     )
-    print("Created root.qcow2")
+    print("Prepared root.qcow2")
 
-    # Phase 2: install Alpine via pexpect
+    # Phase 2: boot and customize
     qemu_cmd = [
         QEMU_BIN,
         "-nodefaults",
@@ -500,10 +583,6 @@ def template_create(name: str, iso: str) -> None:
         "2",
         "-drive",
         f"file={root},format=qcow2,if=virtio",
-        "-cdrom",
-        iso,
-        "-boot",
-        "d",
         "-netdev",
         "user,id=net0",
         "-device",
@@ -512,153 +591,97 @@ def template_create(name: str, iso: str) -> None:
         "mon:stdio",
         "-nographic",
     ]
-    print("Booting ISO...")
+    print("Booting image for customization...")
 
     try:
         child: Any = pexpect.spawn(
             qemu_cmd[0], args=qemu_cmd[1:], timeout=300, encoding="utf-8"
         )
 
-        child.expect("login:", timeout=120)
+        # Debian nocloud boots to login prompt or directly to root shell
+        child.expect([r"login:", r"#"], timeout=120)
         child.sendline("root")
-        child.expect("#")
-        print("Logged in, writing answerfile...")
+        child.expect(r"#", timeout=30)
+        print("Logged in as root.")
 
-        _write_file_via_serial(child, "/tmp/answerfile", ANSWERFILE)
+        # Grow the partition and filesystem to fill resized disk
+        print("Expanding filesystem...")
+        child.sendline("growpart /dev/vda 1")
+        child.expect(r"#", timeout=60)
+        child.sendline("resize2fs /dev/vda1")
+        child.expect(r"#", timeout=60)
 
-        # Pre-set root password so setup-alpine won't prompt
-        child.sendline("echo 'root:root' | chpasswd")
-        child.expect("#")
+        # Install needed packages
+        print("Installing packages (this may take a few minutes)...")
+        child.sendline("apt-get update")
+        child.expect(r"#", timeout=300)
+        child.sendline("apt-get install -y e2fsprogs sudo cloud-guest-utils openssh-server")
+        child.expect(r"#", timeout=300)
 
-        child.sendline("ERASE_DISKS=/dev/vda setup-alpine -f /tmp/answerfile")
-        print("Running setup-alpine (this takes a few minutes)...")
-
-        while True:
-            idx: int = child.expect(
-                [
-                    r"(?i)new password",        # 0
-                    r"(?i)retype password",      # 1
-                    r"(?i)again",                # 2
-                    r"Installation is complete",  # 3 - done
-                    r"localhost:~#",             # 4 - done
-                    r"\r?\n",                    # 5 - any line of output
-                ],
-                timeout=600,
-            )
-            if idx <= 2:
-                child.sendline("root")
-            elif idx <= 4:
-                break
-            elif idx == 5:
-                line = (child.before or "").strip()
-                if line:
-                    print(f"  {line}")
-
-        child.sendline("poweroff")
-        child.expect(pexpect.EOF, timeout=120)
-        child.wait()
-        print("Alpine installed, rebooting to inject init script...")
-
-    except (pexpect.TIMEOUT, pexpect.EOF) as e:
-        try:
-            child.close(force=True)
-        except Exception:
-            pass
-        import shutil
-
-        shutil.rmtree(tpl, ignore_errors=True)
-        print(f"Error: Phase 2 failed: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    # Phase 3: inject guest init script (second boot from installed disk)
-    qemu_cmd_p3 = [
-        QEMU_BIN,
-        "-nodefaults",
-        "-enable-kvm",
-        "-m",
-        "1G",
-        "-smp",
-        "2",
-        "-drive",
-        f"file={root},format=qcow2,if=virtio",
-        "-netdev",
-        "user,id=net0",
-        "-device",
-        "virtio-net-pci,netdev=net0",
-        "-serial",
-        "mon:stdio",
-        "-nographic",
-    ]
-
-    try:
-        child = pexpect.spawn(
-            qemu_cmd_p3[0], args=qemu_cmd_p3[1:], timeout=300, encoding="utf-8"
-        )
-
-        child.expect("login:", timeout=120)
-        child.sendline("root")
-
-        idx = child.expect([r"Password:", r"#"], timeout=30)
-        if idx == 0:
-            child.sendline("root")
-            child.expect("#")
-
-        print("Writing init script...")
-
-        _write_file_via_serial(child, "/etc/init.d/qvm-appvm", QVM_INIT_SCRIPT)
-
-        child.sendline("chmod +x /etc/init.d/qvm-appvm")
-        child.expect("#")
-        child.sendline("rc-update add qvm-appvm boot")
-        child.expect("#")
-
-        print("Installing e2fsprogs and doas...")
-        child.sendline("apk add e2fsprogs doas")
-        child.expect("#", timeout=120)
-
+        # Create user account
         print("Setting up user account...")
-
-        # Create user account with no password (use * not ! to avoid
-        # OpenSSH 10+ treating the account as locked and rejecting pubkey)
-        child.sendline("adduser -D -s /bin/sh user")
-        child.expect("#")
+        child.sendline("useradd -m -s /bin/bash user")
+        child.expect(r"#")
         child.sendline("sed -i 's/^user:[^:]*:/user:*:/' /etc/shadow")
-        child.expect("#")
+        child.expect(r"#")
         child.sendline("sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow")
-        child.expect("#")
+        child.expect(r"#")
 
-        # Configure doas for passwordless root
-        child.sendline("echo 'permit nopass user' > /etc/doas.conf")
-        child.expect("#")
+        # Configure sudo for passwordless root
+        child.sendline("echo 'user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/user")
+        child.expect(r"#")
+        child.sendline("chmod 440 /etc/sudoers.d/user")
+        child.expect(r"#")
 
-        # Set up serial auto-login
-        print("Configuring auto-login...")
-        _write_file_via_serial(child, "/usr/sbin/autologin", AUTOLOGIN_SCRIPT)
-        child.sendline("chmod +x /usr/sbin/autologin")
-        child.expect("#")
-        child.sendline("sed -i '/^ttyS0/d' /etc/inittab")
-        child.expect("#")
-        child.sendline(
-            "echo 'ttyS0::respawn:/sbin/getty -n -l /usr/sbin/autologin"
-            " 115200 ttyS0 vt100' >> /etc/inittab"
+        # Write systemd unit and setup script
+        print("Writing AppVM setup service...")
+        _write_file_via_serial(
+            child, "/etc/systemd/system/qvm-appvm.service", QVM_SYSTEMD_UNIT
         )
-        child.expect("#")
+        _write_file_via_serial(
+            child, "/usr/local/bin/qvm-appvm-setup", QVM_APPVM_SETUP_SCRIPT
+        )
+        child.sendline("chmod +x /usr/local/bin/qvm-appvm-setup")
+        child.expect(r"#")
+        child.sendline("systemctl enable qvm-appvm.service")
+        child.expect(r"#")
+
+        # Configure serial autologin via systemd override
+        print("Configuring serial auto-login...")
+        child.sendline("mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d")
+        child.expect(r"#")
+        autologin_override = (
+            "[Service]\n"
+            "ExecStart=\n"
+            "ExecStart=-/sbin/agetty --autologin user --noclear %I 115200 linux\n"
+        )
+        _write_file_via_serial(
+            child,
+            "/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf",
+            autologin_override,
+        )
+        child.sendline("systemctl enable serial-getty@ttyS0.service")
+        child.expect(r"#")
 
         # Inject SSH public key for passwordless access
         print("Injecting SSH public key...")
         pubkey = ssh_public_key()
         for d in ["/etc/skel/.ssh", "/home/user/.ssh"]:
             child.sendline(f"mkdir -p {d}")
-            child.expect("#")
+            child.expect(r"#")
             child.sendline(f"echo '{pubkey}' > {d}/authorized_keys")
-            child.expect("#")
+            child.expect(r"#")
             child.sendline(f"chmod 700 {d}")
-            child.expect("#")
+            child.expect(r"#")
             child.sendline(f"chmod 600 {d}/authorized_keys")
-            child.expect("#")
+            child.expect(r"#")
         child.sendline("chown -R user:user /home/user/.ssh")
-        child.expect("#")
+        child.expect(r"#")
 
+        # Clean up and power off
+        print("Cleaning up...")
+        child.sendline("apt-get clean")
+        child.expect(r"#", timeout=30)
         child.sendline("poweroff")
         child.expect(pexpect.EOF, timeout=120)
         child.wait()
@@ -668,10 +691,8 @@ def template_create(name: str, iso: str) -> None:
             child.close(force=True)
         except Exception:
             pass
-        import shutil
-
         shutil.rmtree(tpl, ignore_errors=True)
-        print(f"Error: Phase 3 failed: {e}", file=sys.stderr)
+        print(f"Error: template customization failed: {e}", file=sys.stderr)
         sys.exit(1)
 
     print(f"Template '{name}' created successfully.")
@@ -1390,9 +1411,8 @@ def main() -> None:
     tpl = sub.add_parser("template", help="Template management")
     tpl_sub = tpl.add_subparsers(dest="action")
 
-    tc = tpl_sub.add_parser("create", help="Create template from ISO")
+    tc = tpl_sub.add_parser("create", help="Create template from Debian cloud image")
     tc.add_argument("name")
-    tc.add_argument("--iso", required=True, help="Path to Alpine ISO")
 
     ts = tpl_sub.add_parser("start", help="Start template VM")
     ts.add_argument("name")
@@ -1479,7 +1499,7 @@ def main() -> None:
     elif args.category == "template":
         action: str | None = getattr(args, "action", None)
         if action == "create":
-            template_create(args.name, args.iso)
+            template_create(args.name)
         elif action == "start":
             template_start(args.name, args.display)
         elif action == "stop":
