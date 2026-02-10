@@ -890,6 +890,133 @@ def template_list() -> None:
         )
 
 
+def template_destroy(name: str) -> None:
+    ensure_dirs()
+    tpl = template_dir(name)
+
+    if not (tpl / "metadata.json").is_file():
+        print(f"Error: template '{name}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    runtime = get_vm_runtime(name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: template '{name}' is running", file=sys.stderr)
+        sys.exit(1)
+
+    if APPVMS_DIR.is_dir():
+        for d in sorted(APPVMS_DIR.iterdir()):
+            meta_path = d / "metadata.json"
+            if meta_path.is_file():
+                meta = load_metadata(meta_path)
+                if meta.get("template") == name:
+                    print(
+                        f"Error: appvm '{d.name}' depends on template '{name}'",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+    for vm_name, vm_data in list_running_vms():
+        if vm_data.get("vm_type") == "dispvm" and vm_data.get("template") == name:
+            print(
+                f"Error: dispvm '{vm_name}' is using template '{name}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    _cleanup_runtime(name)
+    shutil.rmtree(tpl)
+    print(f"Template '{name}' destroyed.")
+
+
+def template_rename(old_name: str, new_name: str) -> None:
+    ensure_dirs()
+    old_tpl = template_dir(old_name)
+    new_tpl = template_dir(new_name)
+
+    if not (old_tpl / "metadata.json").is_file():
+        print(f"Error: template '{old_name}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    if new_tpl.exists():
+        print(f"Error: template '{new_name}' already exists", file=sys.stderr)
+        sys.exit(1)
+
+    runtime = get_vm_runtime(old_name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: template '{old_name}' is running", file=sys.stderr)
+        sys.exit(1)
+
+    if get_uncommitted_overlay(old_name) is not None:
+        print(
+            f"Error: template '{old_name}' has uncommitted changes",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    for vm_name, vm_data in list_running_vms():
+        if vm_data.get("template") == old_name:
+            print(
+                f"Error: '{vm_name}' is running against template '{old_name}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    _do_flatten(old_name)
+    old_tpl.rename(new_tpl)
+
+    if APPVMS_DIR.is_dir():
+        for d in APPVMS_DIR.iterdir():
+            meta_path = d / "metadata.json"
+            if meta_path.is_file():
+                meta = load_metadata(meta_path)
+                if meta.get("template") == old_name:
+                    meta["template"] = new_name
+                    save_metadata(meta_path, meta)
+
+    _cleanup_runtime(old_name)
+    print(f"Template '{old_name}' renamed to '{new_name}'.")
+
+
+def template_clone(src_name: str, dst_name: str) -> None:
+    ensure_dirs()
+    src_tpl = template_dir(src_name)
+    dst_tpl = template_dir(dst_name)
+
+    if not (src_tpl / "metadata.json").is_file():
+        print(f"Error: template '{src_name}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    if dst_tpl.exists():
+        print(f"Error: template '{dst_name}' already exists", file=sys.stderr)
+        sys.exit(1)
+
+    runtime = get_vm_runtime(src_name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: template '{src_name}' is running", file=sys.stderr)
+        sys.exit(1)
+
+    src_meta = load_metadata(src_tpl / "metadata.json")
+    head = template_disks_dir(src_name) / str(src_meta["head"])
+
+    dst_tpl.mkdir(parents=True)
+    dst_disks = template_disks_dir(dst_name)
+    _mkdir_nocow(dst_disks)
+    dst_root = dst_disks / "root.qcow2"
+
+    print(f"Cloning template '{src_name}' to '{dst_name}'...")
+    subprocess.run(
+        [QEMU_IMG, "convert", str(head), "-O", "qcow2", str(dst_root)],
+        check=True,
+        capture_output=True,
+    )
+
+    save_metadata(
+        dst_tpl / "metadata.json",
+        {"head": "root.qcow2", "ram": src_meta.get("ram", "1G"), "cpus": src_meta.get("cpus", 2)},
+    )
+    print(f"Template '{dst_name}' created from '{src_name}'.")
+
+
 # ── AppVM commands ────────────────────────────────────────────────────────────
 
 
@@ -1039,6 +1166,84 @@ def appvm_list() -> None:
         state = "running" if vm["running"] else "stopped"
         pid = str(vm.get("pid", "")) if vm["running"] else ""
         print(f"{vm['name']:<15} {vm['template']:<15} {state:<10} {pid:<10}")
+
+
+def appvm_destroy(name: str) -> None:
+    ensure_dirs()
+    vm = appvm_dir(name)
+
+    if not (vm / "metadata.json").is_file():
+        print(f"Error: appvm '{name}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    runtime = get_vm_runtime(name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: appvm '{name}' is running", file=sys.stderr)
+        sys.exit(1)
+
+    _cleanup_runtime(name)
+    shutil.rmtree(vm)
+    print(f"AppVM '{name}' destroyed.")
+
+
+def appvm_rename(old_name: str, new_name: str) -> None:
+    ensure_dirs()
+    old_vm = appvm_dir(old_name)
+    new_vm = appvm_dir(new_name)
+
+    if not (old_vm / "metadata.json").is_file():
+        print(f"Error: appvm '{old_name}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    if new_vm.exists():
+        print(f"Error: appvm '{new_name}' already exists", file=sys.stderr)
+        sys.exit(1)
+
+    runtime = get_vm_runtime(old_name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: appvm '{old_name}' is running", file=sys.stderr)
+        sys.exit(1)
+
+    old_vm.rename(new_vm)
+    _cleanup_runtime(old_name)
+    print(f"AppVM '{old_name}' renamed to '{new_name}'.")
+
+
+def appvm_clone(src_name: str, dst_name: str) -> None:
+    ensure_dirs()
+    src_vm = appvm_dir(src_name)
+    dst_vm = appvm_dir(dst_name)
+
+    if not (src_vm / "metadata.json").is_file():
+        print(f"Error: appvm '{src_name}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    if dst_vm.exists():
+        print(f"Error: appvm '{dst_name}' already exists", file=sys.stderr)
+        sys.exit(1)
+
+    runtime = get_vm_runtime(src_name)
+    if runtime is not None and runtime.get("running"):
+        print(f"Error: appvm '{src_name}' is running", file=sys.stderr)
+        sys.exit(1)
+
+    src_meta = load_metadata(src_vm / "metadata.json")
+    src_private = appvm_disks_dir(src_name) / "private.qcow2"
+
+    dst_vm.mkdir(parents=True)
+    dst_disks = appvm_disks_dir(dst_name)
+    _mkdir_nocow(dst_disks)
+    dst_private = dst_disks / "private.qcow2"
+
+    print(f"Cloning appvm '{src_name}' to '{dst_name}'...")
+    subprocess.run(
+        [QEMU_IMG, "convert", str(src_private), "-O", "qcow2", str(dst_private)],
+        check=True,
+        capture_output=True,
+    )
+
+    save_metadata(dst_vm / "metadata.json", src_meta)
+    print(f"AppVM '{dst_name}' created from '{src_name}'.")
 
 
 # ── DispVM commands ───────────────────────────────────────────────────────────
@@ -1414,6 +1619,17 @@ def main() -> None:
 
     tpl_sub.add_parser("list", help="List templates")
 
+    tdestroy = tpl_sub.add_parser("destroy", help="Destroy template")
+    tdestroy.add_argument("name")
+
+    trename = tpl_sub.add_parser("rename", help="Rename template")
+    trename.add_argument("old_name")
+    trename.add_argument("new_name")
+
+    tclone = tpl_sub.add_parser("clone", help="Clone template")
+    tclone.add_argument("src")
+    tclone.add_argument("dst")
+
     app = sub.add_parser("appvm", help="AppVM management")
     app_sub = app.add_subparsers(dest="action")
 
@@ -1436,6 +1652,17 @@ def main() -> None:
     astop.add_argument("name")
 
     app_sub.add_parser("list", help="List AppVMs")
+
+    adestroy = app_sub.add_parser("destroy", help="Destroy AppVM")
+    adestroy.add_argument("name")
+
+    arename = app_sub.add_parser("rename", help="Rename AppVM")
+    arename.add_argument("old_name")
+    arename.add_argument("new_name")
+
+    aclone = app_sub.add_parser("clone", help="Clone AppVM")
+    aclone.add_argument("src")
+    aclone.add_argument("dst")
 
     disp = sub.add_parser("dispvm", help="Disposable VM management")
     disp_sub = disp.add_subparsers(dest="action")
@@ -1494,6 +1721,12 @@ def main() -> None:
             template_flatten(args.name)
         elif action == "list":
             template_list()
+        elif action == "destroy":
+            template_destroy(args.name)
+        elif action == "rename":
+            template_rename(args.old_name, args.new_name)
+        elif action == "clone":
+            template_clone(args.src, args.dst)
         else:
             tpl.print_help()
     elif args.category == "appvm":
@@ -1506,6 +1739,12 @@ def main() -> None:
             appvm_stop(args.name)
         elif action == "list":
             appvm_list()
+        elif action == "destroy":
+            appvm_destroy(args.name)
+        elif action == "rename":
+            appvm_rename(args.old_name, args.new_name)
+        elif action == "clone":
+            appvm_clone(args.src, args.dst)
         else:
             app.print_help()
     elif args.category == "dispvm":
