@@ -13,14 +13,13 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
 import urllib.request
 from pathlib import Path
 from typing import Any
-
-import pexpect  # type: ignore[import-untyped]
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -36,7 +35,7 @@ ROOT_SIZE: str = "4G"
 PRIVATE_SIZE: str = "2G"
 QEMU_BIN: str = "qemu-system-x86_64"
 QEMU_IMG: str = "qemu-img"
-DEBIAN_IMAGE_FILENAME: str = "debian-13-nocloud-amd64.qcow2"
+DEBIAN_IMAGE_FILENAME: str = "debian-13-generic-amd64.qcow2"
 DEBIAN_IMAGE_URL: str = f"https://cloud.debian.org/images/cloud/trixie/latest/{DEBIAN_IMAGE_FILENAME}"
 DEBIAN_SHA512SUMS_URL: str = "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS"
 
@@ -380,14 +379,81 @@ def qemu_monitor_command(path: Path, command: str) -> None:
         s.close()
 
 
-def _write_file_via_serial(child: Any, path: str, content: str) -> None:
-    child.sendline(f"cat > {path} << 'QVMEOF'")
-    time.sleep(0.1)
-    for line in content.split("\n"):
-        child.sendline(line)
-        time.sleep(0.02)
-    child.sendline("QVMEOF")
-    child.expect(r"#", timeout=30)
+def _create_cloud_init_iso(dest: Path, pubkey: str) -> None:
+    """Create a cloud-init NoCloud seed ISO for template provisioning."""
+    autologin_conf = (
+        "[Service]\n"
+        "ExecStart=\n"
+        "ExecStart=-/sbin/agetty --autologin user --noclear %I 115200 linux\n"
+    )
+    user_data = (
+        "#cloud-config\n"
+        "growpart:\n"
+        "  mode: auto\n"
+        "  devices: ['/']\n"
+        "resize_rootfs: true\n"
+        "users:\n"
+        "  - name: user\n"
+        "    shell: /bin/bash\n"
+        "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
+        "    lock_passwd: false\n"
+        "    ssh_authorized_keys:\n"
+        f"      - {pubkey}\n"
+        "packages:\n"
+        "  - e2fsprogs\n"
+        "  - sudo\n"
+        "  - cloud-guest-utils\n"
+        "  - openssh-server\n"
+        "write_files:\n"
+        "  - path: /etc/systemd/system/qvm-appvm.service\n"
+        "    content: |\n"
+        + "".join(f"      {line}\n" for line in QVM_SYSTEMD_UNIT.splitlines())
+        + "  - path: /usr/local/bin/qvm-appvm-setup\n"
+        "    permissions: '0755'\n"
+        "    content: |\n"
+        + "".join(f"      {line}\n" for line in QVM_APPVM_SETUP_SCRIPT.splitlines())
+        + "  - path: /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf\n"
+        "    content: |\n"
+        + "".join(f"      {line}\n" for line in autologin_conf.splitlines())
+        + "  - path: /etc/skel/.ssh/authorized_keys\n"
+        "    permissions: '0600'\n"
+        f"    content: {pubkey}\n"
+        "runcmd:\n"
+        "  - systemctl enable qvm-appvm.service\n"
+        "  - systemctl enable serial-getty@ttyS0.service\n"
+        "  - sed -i 's/^user:[^:]*:/user:*:/' /etc/shadow\n"
+        "  - sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow\n"
+        "  - mkdir -p /home/user/.ssh\n"
+        f"  - cp /etc/skel/.ssh/authorized_keys /home/user/.ssh/authorized_keys\n"
+        "  - chown -R user:user /home/user/.ssh\n"
+        "  - chmod 700 /home/user/.ssh\n"
+        "  - apt-get clean\n"
+        "  - cloud-init clean --logs\n"
+        "power_state:\n"
+        "  mode: poweroff\n"
+        "  timeout: 30\n"
+    )
+    meta_data = "instance-id: qvm-template\nlocal-hostname: qvm\n"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        (tmp / "user-data").write_text(user_data)
+        (tmp / "meta-data").write_text(meta_data)
+        subprocess.run(
+            [
+                "genisoimage",
+                "-output",
+                str(dest),
+                "-volid",
+                "cidata",
+                "-joliet",
+                "-rock",
+                str(tmp / "user-data"),
+                str(tmp / "meta-data"),
+            ],
+            check=True,
+            capture_output=True,
+        )
 
 
 def build_qemu_cmd(
@@ -414,7 +480,7 @@ def build_qemu_cmd(
     if display:
         cmd.extend(["-display", "gtk"])
     else:
-        cmd.append("-nographic")
+        cmd.extend(["-display", "none", "-vga", "std"])
     return cmd
 
 
@@ -572,7 +638,12 @@ def template_create(name: str) -> None:
     )
     print("Prepared root.qcow2")
 
-    # Phase 2: boot and customize
+    # Phase 2: cloud-init provisioning
+    pubkey = ssh_public_key()
+    seed_iso = disks / "seed.iso"
+    print("Creating cloud-init seed ISO...")
+    _create_cloud_init_iso(seed_iso, pubkey)
+
     qemu_cmd = [
         QEMU_BIN,
         "-nodefaults",
@@ -583,116 +654,27 @@ def template_create(name: str) -> None:
         "2",
         "-drive",
         f"file={root},format=qcow2,if=virtio",
+        "-drive",
+        f"file={seed_iso},format=raw,if=virtio,readonly=on",
         "-netdev",
         "user,id=net0",
         "-device",
         "virtio-net-pci,netdev=net0",
         "-serial",
         "mon:stdio",
-        "-nographic",
+        "-display",
+        "none",
+        "-vga",
+        "std",
     ]
-    print("Booting image for customization...")
+    print("Booting image for provisioning (this may take a few minutes)...")
 
-    try:
-        child: Any = pexpect.spawn(
-            qemu_cmd[0], args=qemu_cmd[1:], timeout=300, encoding="utf-8"
-        )
+    result = subprocess.run(qemu_cmd, timeout=600, stdin=subprocess.DEVNULL)
+    seed_iso.unlink(missing_ok=True)
 
-        # Debian nocloud boots to login prompt or directly to root shell
-        child.expect([r"login:", r"#"], timeout=120)
-        child.sendline("root")
-        child.expect(r"#", timeout=30)
-        print("Logged in as root.")
-
-        # Grow the partition and filesystem to fill resized disk
-        print("Expanding filesystem...")
-        child.sendline("growpart /dev/vda 1")
-        child.expect(r"#", timeout=60)
-        child.sendline("resize2fs /dev/vda1")
-        child.expect(r"#", timeout=60)
-
-        # Install needed packages
-        print("Installing packages (this may take a few minutes)...")
-        child.sendline("apt-get update")
-        child.expect(r"#", timeout=300)
-        child.sendline("apt-get install -y e2fsprogs sudo cloud-guest-utils openssh-server")
-        child.expect(r"#", timeout=300)
-
-        # Create user account
-        print("Setting up user account...")
-        child.sendline("useradd -m -s /bin/bash user")
-        child.expect(r"#")
-        child.sendline("sed -i 's/^user:[^:]*:/user:*:/' /etc/shadow")
-        child.expect(r"#")
-        child.sendline("sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow")
-        child.expect(r"#")
-
-        # Configure sudo for passwordless root
-        child.sendline("echo 'user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/user")
-        child.expect(r"#")
-        child.sendline("chmod 440 /etc/sudoers.d/user")
-        child.expect(r"#")
-
-        # Write systemd unit and setup script
-        print("Writing AppVM setup service...")
-        _write_file_via_serial(
-            child, "/etc/systemd/system/qvm-appvm.service", QVM_SYSTEMD_UNIT
-        )
-        _write_file_via_serial(
-            child, "/usr/local/bin/qvm-appvm-setup", QVM_APPVM_SETUP_SCRIPT
-        )
-        child.sendline("chmod +x /usr/local/bin/qvm-appvm-setup")
-        child.expect(r"#")
-        child.sendline("systemctl enable qvm-appvm.service")
-        child.expect(r"#")
-
-        # Configure serial autologin via systemd override
-        print("Configuring serial auto-login...")
-        child.sendline("mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d")
-        child.expect(r"#")
-        autologin_override = (
-            "[Service]\n"
-            "ExecStart=\n"
-            "ExecStart=-/sbin/agetty --autologin user --noclear %I 115200 linux\n"
-        )
-        _write_file_via_serial(
-            child,
-            "/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf",
-            autologin_override,
-        )
-        child.sendline("systemctl enable serial-getty@ttyS0.service")
-        child.expect(r"#")
-
-        # Inject SSH public key for passwordless access
-        print("Injecting SSH public key...")
-        pubkey = ssh_public_key()
-        for d in ["/etc/skel/.ssh", "/home/user/.ssh"]:
-            child.sendline(f"mkdir -p {d}")
-            child.expect(r"#")
-            child.sendline(f"echo '{pubkey}' > {d}/authorized_keys")
-            child.expect(r"#")
-            child.sendline(f"chmod 700 {d}")
-            child.expect(r"#")
-            child.sendline(f"chmod 600 {d}/authorized_keys")
-            child.expect(r"#")
-        child.sendline("chown -R user:user /home/user/.ssh")
-        child.expect(r"#")
-
-        # Clean up and power off
-        print("Cleaning up...")
-        child.sendline("apt-get clean")
-        child.expect(r"#", timeout=30)
-        child.sendline("poweroff")
-        child.expect(pexpect.EOF, timeout=120)
-        child.wait()
-
-    except (pexpect.TIMEOUT, pexpect.EOF) as e:
-        try:
-            child.close(force=True)
-        except Exception:
-            pass
+    if result.returncode != 0:
         shutil.rmtree(tpl, ignore_errors=True)
-        print(f"Error: template customization failed: {e}", file=sys.stderr)
+        print("Error: template provisioning failed", file=sys.stderr)
         sys.exit(1)
 
     print(f"Template '{name}' created successfully.")
