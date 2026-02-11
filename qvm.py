@@ -589,6 +589,7 @@ def build_qemu_cmd(
     ram: str = "512M",
     cpus: int = 1,
     display: bool = False,
+    gl: bool = False,
     netdev_extra: str = "",
     shares: list[tuple[str, str]] | None = None,
 ) -> list[str]:
@@ -613,9 +614,12 @@ def build_qemu_cmd(
     cmd.extend(["-serial", f"unix:{serial_sock_path(name)},server,nowait"])
     cmd.extend(["-monitor", f"unix:{monitor_sock_path(name)},server,nowait"])
     if display:
-        cmd.extend(["-display", "gtk"])
+        if gl:
+            cmd.extend(["-display", "gtk,gl=on", "-device", "virtio-vga-gl"])
+        else:
+            cmd.extend(["-display", "gtk", "-device", "virtio-vga"])
     else:
-        cmd.extend(["-display", "none", "-vga", "std"])
+        cmd.extend(["-display", "none", "-device", "virtio-vga"])
     return cmd
 
 
@@ -815,7 +819,7 @@ def template_create(name: str) -> None:
     print(f"Template '{name}' created successfully.")
 
 
-def template_start(name: str, display: bool = False) -> None:
+def template_start(name: str, display: bool = False, gl: bool = False) -> None:
     ensure_dirs()
     tpl = template_dir(name)
 
@@ -866,6 +870,7 @@ def template_start(name: str, display: bool = False) -> None:
         ram=str(meta.get("ram", "1G")),
         cpus=int(meta.get("cpus", 2)),
         display=display,
+        gl=gl,
         netdev_extra=f",hostfwd=tcp::{ssh_port}-:22",
     )
 
@@ -1185,6 +1190,7 @@ def appvm_create(name: str, template: str) -> None:
 def appvm_start(
     name: str,
     display: bool = False,
+    gl: bool = False,
     ports: list[str] | None = None,
     shares: list[str] | None = None,
 ) -> None:
@@ -1237,6 +1243,7 @@ def appvm_start(
         ram=str(meta.get("ram", "512M")),
         cpus=int(meta.get("cpus", 1)),
         display=display,
+        gl=gl,
         netdev_extra=netdev_extra,
         shares=all_shares,
     )
@@ -1395,6 +1402,7 @@ def appvm_clone(src_name: str, dst_name: str) -> None:
 def dispvm_start(
     template: str,
     display: bool = False,
+    gl: bool = False,
     ports: list[str] | None = None,
     shares: list[str] | None = None,
 ) -> None:
@@ -1453,6 +1461,7 @@ def dispvm_start(
         ram="512M",
         cpus=1,
         display=display,
+        gl=gl,
         netdev_extra=netdev_extra,
         shares=all_shares,
     )
@@ -1758,6 +1767,7 @@ def main() -> None:
     ts = tpl_sub.add_parser("start", help="Start template VM")
     ts.add_argument("name")
     ts.add_argument("--display", action="store_true", help="Graphical display")
+    ts.add_argument("--gl", action="store_true", help="Enable OpenGL acceleration")
 
     tstop = tpl_sub.add_parser("stop", help="Stop template VM")
     tstop.add_argument("name")
@@ -1794,6 +1804,7 @@ def main() -> None:
     astart = app_sub.add_parser("start", help="Start AppVM")
     astart.add_argument("name")
     astart.add_argument("--display", action="store_true", help="Graphical display")
+    astart.add_argument("--gl", action="store_true", help="Enable OpenGL acceleration")
     astart.add_argument(
         "--port",
         action="append",
@@ -1831,6 +1842,7 @@ def main() -> None:
     ds = disp_sub.add_parser("start", help="Start a disposable VM")
     ds.add_argument("template", help="Template to use")
     ds.add_argument("--display", action="store_true", help="Graphical display")
+    ds.add_argument("--gl", action="store_true", help="Enable OpenGL acceleration")
     ds.add_argument(
         "--port",
         action="append",
@@ -1878,7 +1890,10 @@ def main() -> None:
         if action == "create":
             template_create(args.name)
         elif action == "start":
-            template_start(args.name, args.display)
+            if args.gl and not args.display:
+                print("Error: --gl requires --display", file=sys.stderr)
+                sys.exit(1)
+            template_start(args.name, args.display, args.gl)
         elif action == "stop":
             template_stop(args.name)
         elif action == "commit":
@@ -1902,7 +1917,10 @@ def main() -> None:
         if action == "create":
             appvm_create(args.name, args.template)
         elif action == "start":
-            appvm_start(args.name, args.display, args.ports, args.shares)
+            if args.gl and not args.display:
+                print("Error: --gl requires --display", file=sys.stderr)
+                sys.exit(1)
+            appvm_start(args.name, args.display, args.gl, args.ports, args.shares)
         elif action == "stop":
             appvm_stop(args.name)
         elif action == "list":
@@ -1918,7 +1936,10 @@ def main() -> None:
     elif args.category == "dispvm":
         action = getattr(args, "action", None)
         if action == "start":
-            dispvm_start(args.template, args.display, args.ports, args.shares)
+            if args.gl and not args.display:
+                print("Error: --gl requires --display", file=sys.stderr)
+                sys.exit(1)
+            dispvm_start(args.template, args.display, args.gl, args.ports, args.shares)
         elif action == "stop":
             dispvm_stop(args.name)
         elif action == "list":
