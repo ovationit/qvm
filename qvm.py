@@ -94,6 +94,20 @@ if [ -f /rw/config/bind-dirs.conf ]; then
     done < /rw/config/bind-dirs.conf
 fi
 
+# Auto-mount all 9p exports from QEMU under /mnt/<tag>
+mkdir -p /mnt
+modprobe 9pnet_virtio >/dev/null 2>&1 || true
+for dev in /sys/bus/virtio/drivers/9pnet_virtio/virtio*; do
+    [ -r "$dev/mount_tag" ] || continue
+    tag="$(cat "$dev/mount_tag" 2>/dev/null || true)"
+    [ -n "$tag" ] || continue
+    mp="/mnt/$tag"
+    mkdir -p "$mp"
+    if ! mountpoint -q "$mp"; then
+        mount -t 9p -o trans=virtio,version=9p2000.L "$tag" "$mp" || true
+    fi
+done
+
 [ -x /rw/config/rc.local ] && /rw/config/rc.local
 
 exit 0
@@ -567,57 +581,6 @@ def _print_share_info(shares: list[tuple[str, str]]) -> None:
     print("9p shares:")
     for path_text, tag in shares:
         print(f"  {tag}: {path_text} -> /mnt/{tag}")
-
-
-def _auto_mount_9p_shares(name: str, ssh_port: int, shares: list[tuple[str, str]]) -> bool:
-    if not shares:
-        return True
-
-    key = str(ensure_ssh_key())
-    tags = [tag for _, tag in shares]
-    script = (
-        "set -e\n"
-        "sudo modprobe 9pnet_virtio >/dev/null 2>&1 || true\n"
-        "for tag in \"$@\"; do\n"
-        "  mp=\"/mnt/${tag}\"\n"
-        "  sudo mkdir -p \"$mp\"\n"
-        "  if ! mountpoint -q \"$mp\"; then\n"
-        "    sudo mount -t 9p -o trans=virtio,version=9p2000.L \"$tag\" \"$mp\"\n"
-        "  fi\n"
-        "done\n"
-    )
-
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        result = subprocess.run(
-            [
-                "ssh",
-                *_base_ssh_args(key, ssh_port),
-                "-o",
-                "ConnectTimeout=3",
-                "-p",
-                str(ssh_port),
-                "user@localhost",
-                "bash",
-                "-s",
-                "--",
-                *tags,
-            ],
-            input=script,
-            text=True,
-            capture_output=True,
-        )
-        if result.returncode == 0:
-            return True
-        time.sleep(1.0)
-
-    print(
-        f"Error: failed to auto-mount 9p shares in '{name}' within 60s",
-        file=sys.stderr,
-    )
-    if result.stderr.strip():
-        print(result.stderr.strip(), file=sys.stderr)
-    return False
 
 
 def build_qemu_cmd(
@@ -1302,11 +1265,6 @@ def appvm_start(
         },
     )
 
-    if not _auto_mount_9p_shares(name, ssh_port, all_shares):
-        _shutdown_vm(name, proc.pid)
-        _cleanup_runtime(name)
-        sys.exit(1)
-
     print(f"AppVM '{name}' started (SSH on port {ssh_port}).")
     _print_share_info(all_shares)
 
@@ -1524,12 +1482,6 @@ def dispvm_start(
             "private_path": str(private),
         },
     )
-
-    if not _auto_mount_9p_shares(name, ssh_port, all_shares):
-        _shutdown_vm(name, proc.pid)
-        private.unlink(missing_ok=True)
-        _cleanup_runtime(name)
-        sys.exit(1)
 
     print(f"DispVM '{name}' started (SSH on port {ssh_port}).")
     _print_share_info(all_shares)
