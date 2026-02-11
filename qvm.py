@@ -456,6 +456,119 @@ def _create_cloud_init_iso(dest: Path, pubkey: str) -> None:
         )
 
 
+def _normalize_share_tag(tag: str, source: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in tag.strip())
+    cleaned = cleaned.strip("-.")
+    if not cleaned:
+        print(f"Error: invalid 9p tag in {source}: '{tag}'", file=sys.stderr)
+        sys.exit(1)
+    return cleaned
+
+
+def _resolve_share(path_text: str, tag: str | None, source: str) -> tuple[str, str]:
+    host_path = Path(path_text).expanduser()
+    try:
+        resolved = host_path.resolve(strict=True)
+    except FileNotFoundError:
+        print(f"Error: 9p path in {source} does not exist: '{path_text}'", file=sys.stderr)
+        sys.exit(1)
+
+    if not resolved.is_dir():
+        print(f"Error: 9p path in {source} is not a directory: '{resolved}'", file=sys.stderr)
+        sys.exit(1)
+
+    resolved_text = str(resolved)
+    if "," in resolved_text:
+        print(f"Error: 9p path in {source} cannot contain ',' : '{resolved}'", file=sys.stderr)
+        sys.exit(1)
+
+    if tag is None:
+        base = resolved.name or "host"
+        mount_tag = _normalize_share_tag(base, source)
+    else:
+        mount_tag = _normalize_share_tag(tag, source)
+    return resolved_text, mount_tag
+
+
+def _parse_cli_share(spec: str, source: str) -> tuple[str, str]:
+    path_text = spec
+    tag: str | None = None
+    if ":" in spec:
+        path_text, tag = spec.rsplit(":", 1)
+        if not path_text or tag == "":
+            print(
+                f"Error: invalid 9p share in {source}: '{spec}' (expected HOST_DIR[:TAG])",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    return _resolve_share(path_text, tag, source)
+
+
+def _parse_meta_shares(raw: Any, source: str) -> list[tuple[str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        print(f"Error: 9p shares in {source} must be a list", file=sys.stderr)
+        sys.exit(1)
+
+    shares: list[tuple[str, str]] = []
+    for idx, item in enumerate(raw):
+        item_source = f"{source} shares[{idx}]"
+        if isinstance(item, str):
+            shares.append(_parse_cli_share(item, item_source))
+            continue
+        if isinstance(item, dict):
+            if "path" not in item:
+                print(f"Error: missing 'path' in {item_source}", file=sys.stderr)
+                sys.exit(1)
+            path_value = item["path"]
+            if not isinstance(path_value, str):
+                print(f"Error: 'path' in {item_source} must be a string", file=sys.stderr)
+                sys.exit(1)
+            tag_value: str | None = None
+            if "tag" in item and item["tag"] is not None:
+                if not isinstance(item["tag"], str):
+                    print(f"Error: 'tag' in {item_source} must be a string", file=sys.stderr)
+                    sys.exit(1)
+                tag_value = item["tag"]
+            shares.append(_resolve_share(path_value, tag_value, item_source))
+            continue
+        print(
+            f"Error: invalid item in {source} shares (use string or object): {item!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return shares
+
+
+def _combine_shares(
+    meta_shares: list[tuple[str, str]], cli_specs: list[str] | None
+) -> list[tuple[str, str]]:
+    shares = list(meta_shares)
+    for spec in cli_specs or []:
+        shares.append(_parse_cli_share(spec, "--share"))
+
+    seen: dict[str, str] = {}
+    for path_text, tag in shares:
+        prev = seen.get(tag)
+        if prev is not None and prev != path_text:
+            print(
+                f"Error: duplicate 9p tag '{tag}' for paths '{prev}' and '{path_text}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        seen[tag] = path_text
+    return shares
+
+
+def _print_share_info(shares: list[tuple[str, str]]) -> None:
+    if not shares:
+        return
+    print("9p shares:")
+    for path_text, tag in shares:
+        print(f"  {tag}: {path_text}")
+
+
 def build_qemu_cmd(
     name: str,
     drives: list[str],
@@ -463,10 +576,18 @@ def build_qemu_cmd(
     cpus: int = 1,
     display: bool = False,
     netdev_extra: str = "",
+    shares: list[tuple[str, str]] | None = None,
 ) -> list[str]:
     cmd = [QEMU_BIN, "-nodefaults", "-enable-kvm", "-m", ram, "-smp", str(cpus)]
     for drv in drives:
         cmd.extend(["-drive", drv])
+    for idx, (path_text, tag) in enumerate(shares or []):
+        cmd.extend(
+            [
+                "-virtfs",
+                f"local,path={path_text},mount_tag={tag},security_model=none,id=fs{idx}",
+            ]
+        )
     cmd.extend(
         [
             "-netdev",
@@ -1048,7 +1169,10 @@ def appvm_create(name: str, template: str) -> None:
 
 
 def appvm_start(
-    name: str, display: bool = False, ports: list[str] | None = None
+    name: str,
+    display: bool = False,
+    ports: list[str] | None = None,
+    shares: list[str] | None = None,
 ) -> None:
     ensure_dirs()
     vm = appvm_dir(name)
@@ -1063,6 +1187,8 @@ def appvm_start(
 
     meta = load_metadata(vm / "metadata.json")
     tpl_name: str = str(meta["template"])
+    meta_shares = _parse_meta_shares(meta.get("shares"), f"appvm '{name}' metadata")
+    all_shares = _combine_shares(meta_shares, shares)
 
     if not (template_dir(tpl_name) / "metadata.json").is_file():
         print(f"Error: template '{tpl_name}' not found", file=sys.stderr)
@@ -1098,6 +1224,7 @@ def appvm_start(
         cpus=int(meta.get("cpus", 1)),
         display=display,
         netdev_extra=netdev_extra,
+        shares=all_shares,
     )
 
     proc = subprocess.Popen(
@@ -1124,6 +1251,7 @@ def appvm_start(
         },
     )
     print(f"AppVM '{name}' started (SSH on port {ssh_port}).")
+    _print_share_info(all_shares)
 
 
 def appvm_stop(name: str) -> None:
@@ -1250,13 +1378,21 @@ def appvm_clone(src_name: str, dst_name: str) -> None:
 
 
 def dispvm_start(
-    template: str, display: bool = False, ports: list[str] | None = None
+    template: str,
+    display: bool = False,
+    ports: list[str] | None = None,
+    shares: list[str] | None = None,
 ) -> None:
     ensure_dirs()
 
     if not (template_dir(template) / "metadata.json").is_file():
         print(f"Error: template '{template}' not found", file=sys.stderr)
         sys.exit(1)
+    tpl_meta = load_metadata(template_dir(template) / "metadata.json")
+    meta_shares = _parse_meta_shares(
+        tpl_meta.get("shares"), f"template '{template}' metadata"
+    )
+    all_shares = _combine_shares(meta_shares, shares)
 
     _maybe_auto_flatten(template)
 
@@ -1303,6 +1439,7 @@ def dispvm_start(
         cpus=1,
         display=display,
         netdev_extra=netdev_extra,
+        shares=all_shares,
     )
 
     proc = subprocess.Popen(
@@ -1331,6 +1468,7 @@ def dispvm_start(
         },
     )
     print(f"DispVM '{name}' started (SSH on port {ssh_port}).")
+    _print_share_info(all_shares)
 
 
 def dispvm_stop(name: str) -> None:
@@ -1647,6 +1785,13 @@ def main() -> None:
         default=[],
         help="Port forward H:G (repeatable)",
     )
+    astart.add_argument(
+        "--share",
+        action="append",
+        dest="shares",
+        default=[],
+        help="9p share HOST_DIR[:TAG] (repeatable)",
+    )
 
     astop = app_sub.add_parser("stop", help="Stop AppVM")
     astop.add_argument("name")
@@ -1676,6 +1821,13 @@ def main() -> None:
         dest="ports",
         default=[],
         help="Port forward H:G (repeatable)",
+    )
+    ds.add_argument(
+        "--share",
+        action="append",
+        dest="shares",
+        default=[],
+        help="9p share HOST_DIR[:TAG] (repeatable)",
     )
 
     dstop = disp_sub.add_parser("stop", help="Stop and destroy a disposable VM")
@@ -1734,7 +1886,7 @@ def main() -> None:
         if action == "create":
             appvm_create(args.name, args.template)
         elif action == "start":
-            appvm_start(args.name, args.display, args.ports)
+            appvm_start(args.name, args.display, args.ports, args.shares)
         elif action == "stop":
             appvm_stop(args.name)
         elif action == "list":
@@ -1750,7 +1902,7 @@ def main() -> None:
     elif args.category == "dispvm":
         action = getattr(args, "action", None)
         if action == "start":
-            dispvm_start(args.template, args.display, args.ports)
+            dispvm_start(args.template, args.display, args.ports, args.shares)
         elif action == "stop":
             dispvm_stop(args.name)
         elif action == "list":
