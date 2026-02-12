@@ -593,7 +593,7 @@ def build_qemu_cmd(
     netdev_extra: str = "",
     shares: list[tuple[str, str]] | None = None,
 ) -> list[str]:
-    cmd = [QEMU_BIN, "-nodefaults", "-enable-kvm", "-m", ram, "-smp", str(cpus)]
+    cmd = [QEMU_BIN, "-nodefaults", "-enable-kvm", "-cpu", "host", "-m", ram, "-smp", str(cpus)]
     for drv in drives:
         cmd.extend(["-drive", drv])
     for idx, (path_text, tag) in enumerate(shares or []):
